@@ -44,6 +44,17 @@ CLIMB_RATE_MPS = 3.5
 BATTERY_DRAIN_PER_MIN = 3.2    # % per minute at cruise
 LOW_BATTERY_THRESHOLD = 18
 
+# Path following tunables (sim-3 improvements)
+LOOKAHEAD_DISTANCE_KM = 0.25   # How far ahead to "chase" the carrot on the leg
+CROSS_TRACK_GAIN = 1.8         # How strongly to correct lateral error (higher = snappier but can oscillate)
+TURN_BLEND_DISTANCE_KM = 0.12  # Start blending toward next waypoint when this close to current one
+FLYBY_THRESHOLD_KM = 0.035     # Consider waypoint "passed" for fly-by logic (slightly larger than arrival)
+
+# Wind model (sim-5)
+WIND_SPEED_KMH = 0.0
+WIND_DIRECTION_DEG = 270.0     # Direction FROM which the wind is blowing (meteorological convention)
+WIND_GUST_KMH = 0.0            # Max random gust variation
+
 # Simple state machine per drone
 @dataclass
 class DroneAgent:
@@ -117,54 +128,137 @@ class DroneAgent:
                 self._emit_telemetry()
 
     def _start_random_mission(self):
-        """Create a short interesting route for demo purposes."""
+        """Create a short interesting route for demo purposes (with varying leg profiles to showcase improved following)."""
         base_lat, base_lon = self.lat, self.lon
         self.target_waypoints = [
-            {"lat": base_lat + 0.012, "lon": base_lon - 0.009, "alt_m": 65, "speed_kmh": 42},
-            {"lat": base_lat + 0.019, "lon": base_lon + 0.014, "alt_m": 48, "speed_kmh": 35},
-            {"lat": base_lat + 0.007, "lon": base_lon + 0.022, "alt_m": 55, "speed_kmh": 38},
-            {"lat": base_lat - 0.004, "lon": base_lon + 0.008, "alt_m": 40, "speed_kmh": 30},
+            {"lat": base_lat + 0.012, "lon": base_lon - 0.009, "alt_m": 72, "speed_kmh": 45},
+            {"lat": base_lat + 0.019, "lon": base_lon + 0.014, "alt_m": 45, "speed_kmh": 32},
+            {"lat": base_lat + 0.007, "lon": base_lon + 0.022, "alt_m": 58, "speed_kmh": 40},
+            {"lat": base_lat - 0.004, "lon": base_lon + 0.008, "alt_m": 38, "speed_kmh": 28},
         ]
         self.current_wp_index = 0
         self.mission_name = f"Auto patrol {random.randint(10,99)}"
         self._turn_toward_next_wp()
 
     def _fly_toward_current_waypoint(self, dt_min: float):
+        """
+        Improved path following (sim-3):
+        - Carrot chasing with look-ahead
+        - Cross-track error correction
+        - Turn anticipation / fly-by blending
+        - Per-leg desired speed & altitude
+        """
         if not self.target_waypoints:
             return
 
-        wp = self.target_waypoints[self.current_wp_index]
-        target_lat, target_lon = wp["lat"], wp["lon"]
-        target_alt = wp.get("alt_m", 50)
+        n = len(self.target_waypoints)
+        idx = self.current_wp_index
 
-        # Calculate bearing and distance
-        dist_km, bearing = self._haversine_distance_bearing(
+        # Current target waypoint
+        wp = self.target_waypoints[idx]
+        target_lat = wp["lat"]
+        target_lon = wp["lon"]
+        leg_speed = wp.get("speed_kmh", CRUISE_SPEED_KMH)
+        leg_alt = wp.get("alt_m", 50.0)
+
+        # Compute distance & bearing to current target
+        dist_to_wp, bearing_to_wp = self._haversine_distance_bearing(
             self.lat, self.lon, target_lat, target_lon
         )
 
-        if dist_km < 0.03:  # ~30m — consider arrived
-            self.lat = target_lat
-            self.lon = target_lon
-            return
-
-        # Move
-        speed_kmh = wp.get("speed_kmh", CRUISE_SPEED_KMH)
-        distance_this_tick = (speed_kmh / 60.0) * dt_min
-
-        if distance_this_tick >= dist_km:
-            self.lat = target_lat
-            self.lon = target_lon
+        # === Fly-by / Turn anticipation logic ===
+        # If we're getting close to the current waypoint and there is a next one,
+        # start blending our steering toward the following leg.
+        if idx + 1 < n and dist_to_wp < TURN_BLEND_DISTANCE_KM:
+            next_wp = self.target_waypoints[idx + 1]
+            _, bearing_to_next = self._haversine_distance_bearing(
+                target_lat, target_lon, next_wp["lat"], next_wp["lon"]
+            )
+            # Blend factor: 0 when far, 1 when at the waypoint
+            blend = max(0.0, min(1.0, (TURN_BLEND_DISTANCE_KM - dist_to_wp) / TURN_BLEND_DISTANCE_KM))
+            # Blend the desired bearing
+            desired_bearing = self._angle_lerp(bearing_to_wp, bearing_to_next, blend)
         else:
-            ratio = distance_this_tick / dist_km
-            self.lat = self.lat + (target_lat - self.lat) * ratio
-            self.lon = self.lon + (target_lon - self.lon) * ratio
+            desired_bearing = bearing_to_wp
 
-        self.heading_deg = bearing
-        self.speed_kmh = speed_kmh
+        # === Cross-track error correction (for the current leg) ===
+        if idx > 0:
+            prev_wp = self.target_waypoints[idx - 1]
+            prev_lat, prev_lon = prev_wp["lat"], prev_wp["lon"]
 
-        # Simple altitude smoothing
-        alt_diff = target_alt - self.alt_m
-        self.alt_m += max(min(alt_diff, CLIMB_RATE_MPS * 60 * dt_min), -CLIMB_RATE_MPS * 60 * dt_min)
+            # Cross track error (signed lateral deviation in km, positive = right of track)
+            xte = self._cross_track_error_km(self.lat, self.lon, prev_lat, prev_lon, target_lat, target_lon)
+
+            # Correction heading (positive correction turns us back toward the line)
+            correction = math.degrees(math.atan2(xte * CROSS_TRACK_GAIN, 1.0))  # rough proportional
+            desired_bearing = (desired_bearing - correction) % 360
+
+        # === Carrot chasing (look ahead on the current leg) ===
+        # Project a point ahead of us along the desired direction
+        carrot_lat, carrot_lon = self._project_point(
+            self.lat, self.lon, desired_bearing, LOOKAHEAD_DISTANCE_KM
+        )
+
+        # Steer toward the carrot instead of the raw waypoint
+        _, steering_bearing = self._haversine_distance_bearing(
+            self.lat, self.lon, carrot_lat, carrot_lon
+        )
+
+        # === Wind-affected movement (sim-5) ===
+        # leg_speed is treated as airspeed
+        air_north = leg_speed * math.cos(math.radians(steering_bearing))
+        air_east = leg_speed * math.sin(math.radians(steering_bearing))
+
+        wind_north, wind_east = _get_current_wind_vector()
+
+        ground_north = air_north + wind_north
+        ground_east = air_east + wind_east
+
+        ground_speed = math.sqrt(ground_north**2 + ground_east**2)
+        ground_track = (math.degrees(math.atan2(ground_east, ground_north)) + 360) % 360
+
+        distance_this_tick = (ground_speed / 60.0) * dt_min
+
+        # Move using ground track and ground speed
+        new_lat, new_lon = self._project_point(
+            self.lat, self.lon, ground_track, distance_this_tick
+        )
+        self.lat = new_lat
+        self.lon = new_lon
+
+        # Display ground track and groundspeed (most visible effect of wind)
+        self.heading_deg = ground_track
+        self.speed_kmh = ground_speed
+
+        # Smooth altitude toward the leg's desired altitude
+        alt_diff = leg_alt - self.alt_m
+        max_alt_change = CLIMB_RATE_MPS * 60 * dt_min
+        self.alt_m += max(min(alt_diff, max_alt_change), -max_alt_change)
+
+        # === Waypoint advancement (fly-by style) ===
+        # We advance when we're close to the waypoint OR when we've passed the abeam point
+        if dist_to_wp < FLYBY_THRESHOLD_KM:
+            self._advance_waypoint()
+        else:
+            # Check if we have "passed" the waypoint (projection is beyond it)
+            if idx + 1 < n:
+                next_wp = self.target_waypoints[idx + 1]
+                # If distance to next waypoint is now smaller than to current, we've flown past
+                dist_to_next, _ = self._haversine_distance_bearing(
+                    self.lat, self.lon, next_wp["lat"], next_wp["lon"]
+                )
+                if dist_to_next < dist_to_wp * 0.6:  # heuristic for having passed
+                    self._advance_waypoint()
+
+    def _advance_waypoint(self):
+        """Advance to the next waypoint in the mission."""
+        self.current_wp_index += 1
+        n = len(self.target_waypoints)
+
+        if self.current_wp_index >= n:
+            self._complete_mission()
+        else:
+            self._turn_toward_next_wp()
 
     def _drain_battery(self, dt_min: float):
         drain = BATTERY_DRAIN_PER_MIN * dt_min * random.uniform(0.85, 1.15)
@@ -274,6 +368,85 @@ class DroneAgent:
         bearing = (math.degrees(math.atan2(y, x)) + 360) % 360
         return dist_km, bearing
 
+    @staticmethod
+    def _angle_lerp(a: float, b: float, t: float) -> float:
+        """Linearly interpolate between two bearings (handles wrap-around)."""
+        diff = (b - a + 180) % 360 - 180
+        return (a + diff * t) % 360
+
+    @staticmethod
+    def _cross_track_error_km(lat, lon, lat1, lon1, lat2, lon2) -> float:
+        """
+        Signed cross-track error in km (positive = to the right of the line from 1→2).
+        Uses simple spherical approximation.
+        """
+        # Convert to radians
+        lat, lon, lat1, lon1, lat2, lon2 = map(math.radians, [lat, lon, lat1, lon1, lat2, lon2])
+
+        d13 = 2 * math.asin(math.sqrt(
+            math.sin((lat - lat1) / 2) ** 2 +
+            math.cos(lat1) * math.cos(lat) * math.sin((lon - lon1) / 2) ** 2
+        ))
+
+        bearing13 = math.atan2(
+            math.sin(lon - lon1) * math.cos(lat),
+            math.cos(lat1) * math.sin(lat) - math.sin(lat1) * math.cos(lat) * math.cos(lon - lon1)
+        )
+
+        bearing12 = math.atan2(
+            math.sin(lon2 - lon1) * math.cos(lat2),
+            math.cos(lat1) * math.sin(lat2) - math.sin(lat1) * math.cos(lat2) * math.cos(lon2 - lon1)
+        )
+
+        xte = math.asin(math.sin(d13) * math.sin(bearing13 - bearing12)) * 6371.0
+        return xte
+
+    @staticmethod
+    def _project_point(lat, lon, bearing_deg, distance_km) -> Tuple[float, float]:
+        """Project a point forward from (lat, lon) along bearing by distance_km."""
+        R = 6371.0
+        lat_rad = math.radians(lat)
+        lon_rad = math.radians(lon)
+        brng = math.radians(bearing_deg)
+
+        new_lat = math.asin(
+            math.sin(lat_rad) * math.cos(distance_km / R) +
+            math.cos(lat_rad) * math.sin(distance_km / R) * math.cos(brng)
+        )
+
+        new_lon = lon_rad + math.atan2(
+            math.sin(brng) * math.sin(distance_km / R) * math.cos(lat_rad),
+            math.cos(distance_km / R) - math.sin(lat_rad) * math.sin(new_lat)
+        )
+
+        return math.degrees(new_lat), math.degrees(new_lon)
+
+
+# ------------------------------------------------------------------
+# Wind model (sim-5) - module level for easy external control
+# ------------------------------------------------------------------
+
+def set_wind(speed_kmh: float, direction_deg: float, gust_kmh: float = 0.0):
+    """
+    Set the environmental wind affecting all drones.
+    direction_deg = direction the wind is COMING FROM (standard meteo convention).
+    """
+    global WIND_SPEED_KMH, WIND_DIRECTION_DEG, WIND_GUST_KMH
+    WIND_SPEED_KMH = max(0.0, speed_kmh)
+    WIND_DIRECTION_DEG = direction_deg % 360
+    WIND_GUST_KMH = max(0.0, gust_kmh)
+    print(f"[SIM] Wind set: {WIND_SPEED_KMH:.1f} km/h from {WIND_DIRECTION_DEG:.0f}° (gusts ±{WIND_GUST_KMH:.1f})")
+
+
+def _get_current_wind_vector() -> Tuple[float, float]:
+    """Returns (wind_north_kmh, wind_east_kmh) components."""
+    speed = WIND_SPEED_KMH + random.uniform(-WIND_GUST_KMH, WIND_GUST_KMH)
+    # Wind direction is "from", so the vector the air is moving TO is opposite + 180°
+    to_direction = (WIND_DIRECTION_DEG + 180) % 360
+    north = speed * math.cos(math.radians(to_direction))
+    east = speed * math.sin(math.radians(to_direction))
+    return north, east
+
 
 # ----------------------------------------------------------------------
 # Global simulator management
@@ -312,6 +485,9 @@ async def start_simulator():
             agent._start_random_mission()
 
     print(f"[SIM] Started {len(_agents)} virtual aircraft (several already airborne for demo)")
+
+    # Set a default interesting wind for demo value (can be changed via /debug/wind)
+    set_wind(speed_kmh=11.0, direction_deg=240.0, gust_kmh=5.0)
 
     # Immediate test broadcast so clients see something right away
     asyncio.create_task(_initial_demo_broadcast())

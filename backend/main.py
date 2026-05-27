@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 #   cd backend && uvicorn main:app    (from inside backend)
 try:
     from .db import init_db, seed_demo_data
-    from .api import aircraft, geofences
+    from .api import aircraft, geofences, missions
     from .services.simulator import start_simulator, stop_simulator
     from .services.broadcaster import connect as ws_connect, disconnect as ws_disconnect, broadcast
 except ImportError:
@@ -32,7 +32,7 @@ except ImportError:
     from pathlib import Path
     sys.path.insert(0, str(Path(__file__).parent))
     from db import init_db, seed_demo_data  # type: ignore
-    from api import aircraft, geofences  # type: ignore
+    from api import aircraft, geofences, missions  # type: ignore
     from services.simulator import start_simulator, stop_simulator  # type: ignore
     from services.broadcaster import connect as ws_connect, disconnect as ws_disconnect, broadcast  # type: ignore
 
@@ -109,6 +109,7 @@ async def root() -> dict:
 # ------------------------------------------------------------------
 app.include_router(aircraft.router, prefix="/api/v1/aircraft", tags=["aircraft"])
 app.include_router(geofences.router, prefix="/api/v1/geofences", tags=["geofences"])
+app.include_router(missions.router, prefix="/api/v1/missions", tags=["missions"])
 
 # ------------------------------------------------------------------
 # Real-time telemetry (WebSocket + ingestion for adapters)
@@ -168,6 +169,22 @@ async def force_demo_telemetry():
         await broadcast({"type": "telemetry", "data": snap.model_dump(mode="json")})
         sent += 1
     return {"broadcasted": sent, "message": "Check your WS client"}
+
+
+@app.post("/api/v1/debug/wind", tags=["debug"])
+async def set_wind_debug(speed_kmh: float = 12.0, direction_deg: float = 270.0, gust_kmh: float = 4.0):
+    """
+    Change the wind affecting all simulated aircraft in real time.
+    Great for demonstrating wind drift and crab angles.
+    """
+    from .services.simulator import set_wind
+    set_wind(speed_kmh, direction_deg, gust_kmh)
+    return {
+        "wind_speed_kmh": speed_kmh,
+        "wind_from_deg": direction_deg,
+        "gust_kmh": gust_kmh,
+        "message": "Wind updated for all drones"
+    }
 
 
 # ------------------------------------------------------------------
