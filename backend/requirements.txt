@@ -1,0 +1,25 @@
+# UAIMP Backend - Python dependencies (prototype speed / minimal)
+# Install with: pip install -r requirements.txt   (or uv pip install -r requirements.txt)
+
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.9.0
+pydantic-settings>=2.5.0
+
+# Async SQLite (lightweight, no extra server)
+aiosqlite>=0.20.0
+
+# Geospatial (pure Python, zero-config for prototype)
+shapely>=2.0.6
+
+# Auth (lightweight JWT for demo)
+python-jose[cryptography]>=3.3.0
+passlib[bcrypt]>=1.7.4
+python-multipart>=0.0.9   # for form login if needed
+
+# Dev / utilities
+python-dotenv>=1.0.1
+httpx>=0.27.0             # for any future adapter tests or health checks
+
+# Optional but recommended for real adapter work (commented until needed)
+# pymavlink>=2.4.0        # MAVLink parsing for real flight controller adapters
